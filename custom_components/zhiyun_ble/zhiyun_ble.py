@@ -33,6 +33,8 @@ _CONNECT_TIMEOUT: Final = 20.0
 _CONNECT_ATTEMPTS: Final = 4
 _WRITE_TIMEOUT: Final = 10.0
 _DEFAULT_IDLE_DISCONNECT: Final = 20.0
+# Persistent mode: keep the link up and reconnect with backoff when it drops.
+_RECONNECT_BACKOFF: Final = (2.0, 5.0, 10.0, 30.0, 60.0)
 _POWER_SETTLE_DELAY: Final = 0.1
 _INIT_STEP_DELAY: Final = 0.1
 
@@ -78,11 +80,13 @@ class ZhiyunDevice:
         ble_device: BLEDevice,
         name: str,
         *,
-        idle_disconnect_after: float = _DEFAULT_IDLE_DISCONNECT,
+        idle_disconnect_after: float | None = None,
     ) -> None:
         self._ble_device = ble_device
         self._name = name
-        self._idle_disconnect_after = idle_disconnect_after
+        self._idle_disconnect_after = idle_disconnect_after  # None = persistent
+        self._closing = False
+        self._reconnect_task: asyncio.Task[None] | None = None
 
         self._client: BleakClient | None = None
         self._write_char: BleakGATTCharacteristic | None = None
@@ -131,6 +135,50 @@ class ZhiyunDevice:
         """
         self._ble_device = ble_device
         self.set_available(True)
+        # Light is advertising again: reconnect right away if we lost the link.
+        if self._persistent and not self.is_connected and self._reconnect_task is None:
+            self._schedule_reconnect(immediate=True)
+
+    @property
+    def _persistent(self) -> bool:
+        return self._idle_disconnect_after is None and not self._closing
+
+    @property
+    def is_connected(self) -> bool:
+        return self._client is not None and self._client.is_connected
+
+    def async_start(self) -> None:
+        """Open the link in the background so the first command is instant."""
+        if self._idle_disconnect_after is None:
+            self._schedule_reconnect(immediate=True)
+
+    def _schedule_reconnect(self, *, immediate: bool = False) -> None:
+        if not self._persistent:
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        self._reconnect_task = asyncio.get_running_loop().create_task(
+            self._reconnect_loop(immediate)
+        )
+
+    async def _reconnect_loop(self, immediate: bool) -> None:
+        attempt = 0
+        try:
+            while self._persistent and not self.is_connected:
+                if not immediate or attempt > 0:
+                    delay = _RECONNECT_BACKOFF[min(attempt, len(_RECONNECT_BACKOFF) - 1)]
+                    await asyncio.sleep(delay)
+                attempt += 1
+                try:
+                    async with self._lock:
+                        await self._ensure_connected()
+                    _LOGGER.debug("%s: persistent link established", self._name)
+                except ZhiyunError as err:
+                    _LOGGER.debug("%s: reconnect attempt %d failed: %s", self._name, attempt, err)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._reconnect_task = None
 
     def set_available(self, available: bool) -> None:
         if self._available == available:
@@ -203,6 +251,10 @@ class ZhiyunDevice:
         self._arm_idle_disconnect()
 
     async def async_disconnect(self) -> None:
+        self._closing = True
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
+            self._reconnect_task = None
         self._cancel_idle_disconnect()
         async with self._lock:
             await self._disconnect_locked()
@@ -345,6 +397,8 @@ class ZhiyunDevice:
         _LOGGER.debug("%s: GATT link dropped", self._name)
         self._client = None
         self._write_char = None
+        if self._persistent:
+            self._schedule_reconnect()
 
     async def _force_disconnect(self) -> None:
         """Best-effort teardown after a write failure. Safe to call if already dead."""
@@ -358,9 +412,13 @@ class ZhiyunDevice:
                 await client.disconnect()
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("%s: force disconnect error: %s", self._name, err)
+        if self._persistent:
+            self._schedule_reconnect()
 
     def _arm_idle_disconnect(self) -> None:
         self._cancel_idle_disconnect()
+        if self._idle_disconnect_after is None:
+            return
         self._disconnect_timer = asyncio.create_task(self._idle_disconnect())
 
     def _cancel_idle_disconnect(self) -> None:

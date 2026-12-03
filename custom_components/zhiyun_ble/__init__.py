@@ -64,6 +64,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ZhiyunConfigEntry) -> bo
         )
     )
     entry.async_on_unload(device.async_disconnect)
+    # Keep a persistent link so commands don't wait for a reconnect.
+    device.async_start()
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
