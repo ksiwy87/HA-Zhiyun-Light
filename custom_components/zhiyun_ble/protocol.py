@@ -220,6 +220,11 @@ def is_rgb_model(model_code: str | None) -> bool:
     return COLOR_CONTROL_ENABLED and model_code in RGB_MODELS
 
 
+def encode_read(value_len: int) -> bytes:
+    """Read request: target + operation 0 + zero-filled value of the command's size."""
+    return _SUBCMD_CONTROL + b"\x00" + bytes(value_len)
+
+
 def encode_query() -> bytes:
     return _SUBCMD_CONTROL + b"\x00\x00"
 

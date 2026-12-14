@@ -86,6 +86,9 @@ class ZhiyunDevice:
         self._name = name
         self._idle_disconnect_after = idle_disconnect_after  # None = persistent
         self._closing = False
+        # Set when the light vanished (e.g. unplugged); used to infer state on return.
+        self._was_unavailable = False
+        self._power_reported = False
         self._reconnect_task: asyncio.Task[None] | None = None
 
         self._client: BleakClient | None = None
@@ -184,6 +187,8 @@ class ZhiyunDevice:
         if self._available == available:
             return
         self._available = available
+        if not available:
+            self._was_unavailable = True
         for callback in tuple(self._availability_callbacks):
             try:
                 callback(available)
@@ -381,7 +386,12 @@ class ZhiyunDevice:
             (Command.GET_FIRMWARE, b""),
             (Command.READ_DEVICE_STATE, p.encode_query()),
             (Command.QUERY_BRIGHTNESS, p.encode_query()),
+            # Read back actual state so HA matches the light after a power cycle.
+            (Command.POWER_STATE, p.encode_read(1)),
+            (Command.SET_BRIGHTNESS, p.encode_read(4)),
+            (Command.SET_COLOR_TEMP, p.encode_read(2)),
         )
+        self._power_reported = False
         if self.supports_color:
             # Diagnostic: read back current HSI so units can be checked in logs.
             handshake += ((Command.SET_HSI, p.encode_hsi_query()),)
@@ -392,6 +402,14 @@ class ZhiyunDevice:
                 _LOGGER.warning("%s: init step %s failed", self._name, command.name)
                 return
             await asyncio.sleep(_INIT_STEP_DELAY)
+        await asyncio.sleep(_INIT_STEP_DELAY)  # let the last replies arrive
+        if self._was_unavailable and not self._power_reported:
+            # The light came back after being unplugged and didn't report its
+            # power state; Zhiyun lights come up lit, so assume on.
+            _LOGGER.debug("%s: back after power loss, assuming on", self._name)
+            brightness = self._state.brightness or self._last_nonzero_brightness
+            self._update_state(is_on=True, brightness=brightness)
+        self._was_unavailable = False
 
     def _on_unexpected_disconnect(self, _client: BleakClient) -> None:
         _LOGGER.debug("%s: GATT link dropped", self._name)
@@ -463,12 +481,23 @@ class ZhiyunDevice:
         match command:
             case Command.SET_BRIGHTNESS:
                 if (value := p.decode_brightness_response(payload)) is not None:
-                    self._update_state(brightness=value, is_on=value > 0)
+                    if _is_read(payload):
+                        # A read reply of 0 may just be an echo of our zeros: ignore it.
+                        if value > 0:
+                            self._last_nonzero_brightness = value
+                            self._update_state(brightness=value)
+                    else:
+                        self._update_state(brightness=value, is_on=value > 0)
             case Command.SET_COLOR_TEMP:
                 if (kelvin := p.decode_color_temp_response(payload)) is not None:
-                    self._update_state(color_temp_kelvin=kelvin)
+                    if p.COLOR_TEMP_MIN_KELVIN <= kelvin <= p.COLOR_TEMP_MAX_KELVIN:
+                        self._update_state(color_temp_kelvin=kelvin)
             case Command.POWER_STATE:
                 if (is_on := p.decode_power_response(payload)) is not None:
+                    if _is_read(payload) and not is_on:
+                        # Ambiguous: a zero read reply may just echo our request.
+                        return
+                    self._power_reported = True
                     self._update_state(is_on=is_on)
             case Command.SET_HSI:
                 if (hsi := p.decode_hsi_response(payload)) is not None:
@@ -493,6 +522,11 @@ class ZhiyunDevice:
                 callback(new_state)
             except Exception:  # noqa: BLE001 — callbacks are user code
                 _LOGGER.exception("%s: state callback raised", self._name)
+
+
+def _is_read(payload: bytes) -> bool:
+    """Byte 2 of a control payload is the operation: 0 = read, 1 = set."""
+    return len(payload) > 2 and payload[2] == 0x00
 
 
 def _subscribe[T](registry: list[T], callback: T) -> Callable[[], None]:
