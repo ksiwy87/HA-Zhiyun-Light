@@ -12,8 +12,8 @@ from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_ADDRESS, Platform
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import CONF_ADDRESS, EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 
 from .zhiyun_ble import ZhiyunDevice
@@ -64,6 +64,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ZhiyunConfigEntry) -> bo
         )
     )
     entry.async_on_unload(device.async_disconnect)
+
+    async def _on_hass_stop(_event: Event) -> None:
+        # HA doesn't unload entries on shutdown. Without this the proxy keeps the
+        # link open, the light stops advertising and is "not in range" after restart.
+        await device.async_disconnect()
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_hass_stop)
+    )
     # Keep a persistent link so commands don't wait for a reconnect.
     device.async_start()
 

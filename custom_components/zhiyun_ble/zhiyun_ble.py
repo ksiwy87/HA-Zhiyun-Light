@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -33,6 +33,8 @@ _CONNECT_TIMEOUT: Final = 20.0
 _CONNECT_ATTEMPTS: Final = 4
 _WRITE_TIMEOUT: Final = 10.0
 _DEFAULT_IDLE_DISCONNECT: Final = 20.0
+# Max time a command waits for the link before failing instead of queueing.
+_COMMAND_WAIT: Final = 30.0
 # Persistent mode: keep the link up and reconnect with backoff when it drops.
 _RECONNECT_BACKOFF: Final = (2.0, 5.0, 10.0, 30.0, 60.0)
 _POWER_SETTLE_DELAY: Final = 0.1
@@ -87,6 +89,7 @@ class ZhiyunDevice:
         self._idle_disconnect_after = idle_disconnect_after  # None = persistent
         self._closing = False
         self._rx_count = 0
+        self._command_generation = 0
         # Set when the light vanished (e.g. unplugged); used to infer state on return.
         self._was_unavailable = False
         self._power_reported = False
@@ -185,6 +188,9 @@ class ZhiyunDevice:
             self._reconnect_task = None
 
     def set_available(self, available: bool) -> None:
+        if not available and self.is_connected:
+            # A connected light stops advertising; that is not "unavailable".
+            return
         if self._available == available:
             return
         self._available = available
@@ -211,49 +217,77 @@ class ZhiyunDevice:
         color_temp_kelvin: int | None = None,
         hs_color: tuple[float, float] | None = None,
     ) -> None:
-        async with self._lock:
-            await self._ensure_connected()
+        async def action() -> None:
             if not self._state.is_on:
                 await self._power(on=True)
                 await asyncio.sleep(_POWER_SETTLE_DELAY)
             target = brightness if brightness is not None else self._last_nonzero_brightness
             if hs_color is not None and self.supports_color:
                 await self._hsi(hs_color, target)
-                return_after = True
-            else:
-                return_after = False
-                if color_temp_kelvin is not None:
-                    await self._color_temp(color_temp_kelvin)
-            if not return_after and target > 0:
+                return
+            if color_temp_kelvin is not None:
+                await self._color_temp(color_temp_kelvin)
+            if target > 0:
                 if self._state.color_mode == "hs" and self._state.hs_color and color_temp_kelvin is None:
                     # Stay in colour mode: re-send HSI with the new intensity.
                     await self._hsi(self._state.hs_color, target)
                 else:
                     await self._brightness(target)
-        self._arm_idle_disconnect()
+
+        await self._run_command(action)
 
     async def async_turn_off(self) -> None:
-        async with self._lock:
-            await self._ensure_connected()
+        async def action() -> None:
             await self._power(on=False)
-        self._arm_idle_disconnect()
+
+        await self._run_command(action)
 
     async def async_set_brightness(self, value: float) -> None:
-        async with self._lock:
-            await self._ensure_connected()
+        async def action() -> None:
             if value <= 0:
                 await self._power(on=False)
-            else:
-                if not self._state.is_on:
-                    await self._power(on=True)
-                    await asyncio.sleep(_POWER_SETTLE_DELAY)
-                await self._brightness(value)
-        self._arm_idle_disconnect()
+                return
+            if not self._state.is_on:
+                await self._power(on=True)
+                await asyncio.sleep(_POWER_SETTLE_DELAY)
+            await self._brightness(value)
+
+        await self._run_command(action)
 
     async def async_set_color_temp_kelvin(self, kelvin: int) -> None:
-        async with self._lock:
-            await self._ensure_connected()
+        async def action() -> None:
             await self._color_temp(kelvin)
+
+        await self._run_command(action)
+
+    async def _run_command(self, action: Callable[[], Awaitable[None]]) -> None:
+        """Run a user command; only the newest pending command is executed.
+
+        While the light is (re)connecting, clicks pile up behind the lock. Each
+        command takes a generation number; when the lock frees up, older
+        commands see a newer one queued and skip themselves, so the light does
+        not replay a burst of stale on/off toggles once the link comes back.
+        """
+        self._command_generation += 1
+        generation = self._command_generation
+        try:
+            async with asyncio.timeout(_COMMAND_WAIT):
+                await self._lock.acquire()
+        except TimeoutError as err:
+            raise ZhiyunConnectionError(
+                f"{self._name}: light not connected yet, try again in a moment"
+            ) from err
+        try:
+            if generation != self._command_generation:
+                _LOGGER.debug("%s: command superseded, skipping", self._name)
+                return
+            await self._ensure_connected()
+            if generation != self._command_generation:
+                _LOGGER.debug("%s: command superseded while connecting", self._name)
+                return
+            await action()
+        finally:
+            self._lock.release()
         self._arm_idle_disconnect()
 
     async def async_disconnect(self) -> None:
@@ -376,6 +410,7 @@ class ZhiyunDevice:
         self._write_char = write_char
 
         await self._run_init_handshake()
+        self.set_available(True)
 
     async def _run_init_handshake(self) -> None:
         """Query device identity and current state on connect.
