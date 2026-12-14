@@ -86,6 +86,7 @@ class ZhiyunDevice:
         self._name = name
         self._idle_disconnect_after = idle_disconnect_after  # None = persistent
         self._closing = False
+        self._rx_count = 0
         # Set when the light vanished (e.g. unplugged); used to infer state on return.
         self._was_unavailable = False
         self._power_reported = False
@@ -311,7 +312,9 @@ class ZhiyunDevice:
         _LOGGER.debug("%s: TX %s %s", self._name, command.name, frame.hex(" "))
         try:
             async with asyncio.timeout(_WRITE_TIMEOUT):
-                await self._client.write_gatt_char(self._write_char, frame, response=False)
+                # With response: a broken link (e.g. ESP32 "write_char failed")
+                # raises here instead of silently dropping the command.
+                await self._client.write_gatt_char(self._write_char, frame, response=True)
         except (TimeoutError, BleakError, OSError) as err:
             # Link is likely dead; drop cached client so the next call reconnects.
             await self._force_disconnect()
@@ -395,14 +398,21 @@ class ZhiyunDevice:
         if self.supports_color:
             # Diagnostic: read back current HSI so units can be checked in logs.
             handshake += ((Command.SET_HSI, p.encode_hsi_query()),)
+        rx_before = self._rx_count
         for command, payload in handshake:
             try:
                 await self._write(command, payload)
             except ZhiyunConnectionError:
                 _LOGGER.warning("%s: init step %s failed", self._name, command.name)
-                return
+                raise
             await asyncio.sleep(_INIT_STEP_DELAY)
         await asyncio.sleep(_INIT_STEP_DELAY)  # let the last replies arrive
+        if self._rx_count == rx_before:
+            # Link reports connected but the light answered nothing: the
+            # connection is broken (seen as cfg_mtu/write failures on the proxy).
+            _LOGGER.warning("%s: no replies after connect, reconnecting", self._name)
+            await self._force_disconnect()
+            raise ZhiyunConnectionError(f"{self._name}: light did not respond")
         if self._was_unavailable and not self._power_reported:
             # The light came back after being unplugged and didn't report its
             # power state; Zhiyun lights come up lit, so assume on.
@@ -470,6 +480,7 @@ class ZhiyunDevice:
 
     def _on_notify(self, _char: BleakGATTCharacteristic, data: bytearray) -> None:
         _LOGGER.debug("%s: RX %s", self._name, bytes(data).hex(" "))
+        self._rx_count += 1
         try:
             response = p.parse_frame(bytes(data))
         except ProtocolError as err:
@@ -494,9 +505,6 @@ class ZhiyunDevice:
                         self._update_state(color_temp_kelvin=kelvin)
             case Command.POWER_STATE:
                 if (is_on := p.decode_power_response(payload)) is not None:
-                    if _is_read(payload) and not is_on:
-                        # Ambiguous: a zero read reply may just echo our request.
-                        return
                     self._power_reported = True
                     self._update_state(is_on=is_on)
             case Command.SET_HSI:
